@@ -74,7 +74,10 @@ inline torch::Tensor eval_const_cv_pressure_delta(torch::Tensor const& thermal0,
 //! and dthermal broadcast over the trailing shape. gas0, dgas and dcv are the
 //! sums over species of rho0, drho with the coefficients. The species
 //! contraction is an elementwise product summed over the species axis, not a
-//! matmul: it has no TF32 path on CUDA.
+//! matmul: it has no TF32 path on CUDA; it is formed one species at a time,
+//! so its largest intermediate has the inputs' (nspecies, ...) size. The
+//! species sum's order differs between devices above two species, so CPU and
+//! CUDA results agree to round-off, not bitwise, for larger mixtures.
 inline torch::Tensor eval_const_cv_pressure_delta(
     torch::Tensor const& thermal0, torch::Tensor const& cv0,
     torch::Tensor const& dthermal, torch::Tensor const& drho,
@@ -95,14 +98,18 @@ inline torch::Tensor eval_const_cv_pressure_delta(
   auto dcv = (drho * c).sum(0);
   // coef[s][t] = g_s c_t - g_t c_s, antisymmetric; coef_rho0[s] = sum_t
   // coef[s][t] rho0[t] as an elementwise product summed over t (no matmul,
-  // so no TF32 path on CUDA)
+  // so no TF32 path on CUDA), one species at a time: the largest
+  // intermediate is (nspecies, ...) like the inputs, not
+  // (nspecies, nspecies, ...)
   auto gv = gas_coef.to(drho.options()).reshape({ns, 1});
   auto cv = cv_coef.to(drho.options()).reshape({ns, 1});
   auto coef = gv * cv.t() - gv.t() * cv;  // (ns, ns)
-  std::vector<int64_t> cshape(drho.dim() + 1, 1);
-  cshape[0] = ns, cshape[1] = ns;
-  auto coef_rho0 = (coef.reshape(cshape) * r0.unsqueeze(0)).sum(1);
-  auto composition = (drho * coef_rho0).sum(0);
+  torch::Tensor composition;
+  for (int64_t s = 0; s < ns; ++s) {
+    auto coef_rho0_s = (coef[s].reshape(shape) * r0).sum(0);
+    auto term = drho[s] * coef_rho0_s;
+    composition = s == 0 ? term : composition + term;
+  }
   return (dthermal * (gas0 + dgas) + thermal0 / cv0 * composition) /
          (cv0 + dcv);
 }

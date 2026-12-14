@@ -45,6 +45,7 @@ struct SpeciesRow {
   std::vector<double> g, c;                     // per species
   std::vector<std::vector<double>> rho0, drho;  // (species, cells)
   std::vector<double> thermal0, dthermal;       // (cells)
+  bool cuda_bitwise = true;  // CPU and CUDA agree bitwise (small species sums)
 };
 
 class PressureDeltaSpeciesForm : public ::testing::TestWithParam<SpeciesRow> {};
@@ -94,16 +95,29 @@ TEST_P(PressureDeltaSpeciesForm, MatchesDoubleTotalsAtRelativeRoundOff) {
   auto dp32_mixed = kintera::eval_const_cv_pressure_delta(
       f32(thermal0), cv0_32, f32(dthermal), f32(drho), rho0, g, c);
   EXPECT_TRUE(torch::equal(dp32_mixed, dp32)) << r.name;
-  // the same rows on CUDA when a device is present: bitwise with the CPU
+  // the same rows on CUDA when a device is present: bitwise with the CPU for
+  // the small rows; above two species the species sum's order differs by
+  // device, so the FP64 row holds to 1e-11 relative and the FP32 row to the
+  // same 8 eps32 bound
   if (torch::cuda::is_available()) {
     auto cu = [](torch::Tensor const& t) { return t.to(torch::kCUDA); };
     auto dp_cuda = kintera::eval_const_cv_pressure_delta(
         cu(thermal0), cu(cv0), cu(dthermal), cu(drho), cu(rho0), cu(g), cu(c));
-    EXPECT_TRUE(torch::equal(dp_cuda.cpu(), dp)) << r.name;
     auto dp32_cuda = kintera::eval_const_cv_pressure_delta(
         cu(f32(thermal0)), cu(cv0_32), cu(f32(dthermal)), cu(f32(drho)),
         cu(f32(rho0)), cu(f32(g)), cu(f32(c)));
-    EXPECT_TRUE(torch::equal(dp32_cuda.cpu(), dp32)) << r.name;
+    if (r.cuda_bitwise) {
+      EXPECT_TRUE(torch::equal(dp_cuda.cpu(), dp)) << r.name;
+      EXPECT_TRUE(torch::equal(dp32_cuda.cpu(), dp32)) << r.name;
+    } else {
+      EXPECT_TRUE(torch::allclose(dp_cuda.cpu(), expected, 1.e-11, 1.e-9))
+          << r.name;
+      EXPECT_TRUE(((dp32_cuda.cpu().to(torch::kFloat64) - expected).abs() <=
+                   8. * eps32 * scale)
+                      .all()
+                      .item<bool>())
+          << r.name << " " << dp32_cuda.cpu() << expected;
+    }
   }
   if (ns == 1) {
     // one species: the composition share is exactly zero, so the FP32 result
@@ -137,7 +151,32 @@ INSTANTIATE_TEST_SUITE_P(
                    {{1.1, 1.1, 1.1}, {0.01, 0.01, 0.01}},
                    {{0.05, -0.03, 0.001}, {0.001, -0.0005, 0.0002}},
                    {2.5e5, 2.5e5, 2.5e5},
-                   {3.e2, -1.5e2, 1.e-3}}),
+                   {3.e2, -1.5e2, 1.e-3}},
+        // eight species (dry air, water vapor, two condensates with R = 0,
+        // four trace gases): the composition term with every pair active;
+        // the species sum's order differs by device above two species
+        SpeciesRow{"eight_species",
+                   {287., 461.5, 0., 0., 188.9, 296.8, 2077., 4124.},
+                   {717.5, 1384.5, 4186., 2108., 650., 743., 3116., 10160.},
+                   {{1.1, 1.1, 1.1},
+                    {0.01, 0.008, 0.012},
+                    {0.002, 0.001, 0.},
+                    {0.001, 0., 0.0005},
+                    {5.e-4, 6.e-4, 4.e-4},
+                    {8.e-4, 8.e-4, 8.e-4},
+                    {1.e-4, 2.e-4, 1.e-4},
+                    {3.e-5, 3.e-5, 2.e-5}},
+                   {{0.05, -0.03, 0.001},
+                    {0.001, -0.0005, 0.0002},
+                    {-0.0002, 0.0001, 0.},
+                    {0.0001, 0., -0.0001},
+                    {1.e-5, -2.e-5, 0.},
+                    {-3.e-5, 3.e-5, 1.e-5},
+                    {2.e-6, 0., -1.e-6},
+                    {1.e-6, -1.e-6, 0.}},
+                   {2.5e5, 2.5e5, 2.5e5},
+                   {3.e2, -1.5e2, 1.e-3},
+                   false}),
     [](::testing::TestParamInfo<SpeciesRow> const& info) {
       return info.param.name;
     });
